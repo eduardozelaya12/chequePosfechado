@@ -1,0 +1,182 @@
+"""
+API FastAPI Cheques Posfechados Argentina
+Lê um arquivo Excel (.xlsx) cujo caminho vem no campo FILE_INBOUND do request body.
+O Excel deve ter duas abas:
+  - Sheet 0 (CABECERA): cabeçalho do cheque
+  - Sheet 1 (DETALLE) : linhas/detalhe do cheque
+
+Retorna JSON no formato AJ_POSCQ_H_DOC / AJ_POSCQ_L_DOC.
+"""
+
+import os
+import math
+from typing import Any
+
+import pandas as pd
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+app = FastAPI(title="Cheques Posfechados API", version="1.0.0")
+
+# ── Tradução de caminhos UNC → volume Docker ─────────────────────────────────
+# O PeopleSoft envia o path no formato Windows UNC.
+# Dentro do container o share está montado em /data/LOGS_BR.
+UNC_PREFIX = os.getenv("UNC_PREFIX", r"\\ajbogapps1\LOGS_BR")
+DOCKER_MOUNT = os.getenv("DOCKER_MOUNT", "/data/LOGS_BR")
+
+
+def _translate_path(raw_path: str) -> str:
+    """Converte caminho UNC Windows para o ponto de montagem Docker."""
+    normalized = raw_path.strip().replace("\\", "/")
+    unc_normalized = UNC_PREFIX.replace("\\", "/")
+    if normalized.lower().startswith(unc_normalized.lower()):
+        return DOCKER_MOUNT + normalized[len(unc_normalized):]
+    return raw_path
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+# ── Mapeamento de colunas ────────────────────────────────────────────────────
+CABECERA_COLS = {
+    "SECUENCIA":        "SECUENCIA",
+    "DEPOSIT_BU":       "DEPOSIT_BU",
+    "CUST_ID":          "CUST_ID",
+    "AJ_TIPO_CHEQUE":   "AJ_TIPO_CHEQUE",
+    "LC_NUM_CHEQUE":    "LC_NUM_CHEQUE",
+    "LC_PLAZA_BANCO":   "LC_PLAZA_BANCO",
+    "LC_CODIGO_BANCO":  "LC_CODIGO_BANCO",
+    "SALES_PERSON":     "SALES_PERSON",
+    "LC_CUENTA_BANCO":  "LC_CUENTA_BANCO",
+    "LC_FECHA_RECAUDO": "LC_FECHA_RECAUDO",
+    "LC_FECHA_VENC":    "LC_FECHA_VENC",
+    "LC_FECHA_EMISION": "LC_FECHA_EMISION",
+    "LC_NRO_RECIBO":    "LC_NRO_RECIBO",
+    "CURRENCY_CD":      "CURRENCY_CD",
+    "TOTAL_AMT":        "TOTAL_AMT",
+}
+
+DETALLE_COLS = {
+    "SECUENCIA CABECERA": "SECUENCIA_CABECERA",
+    "ANTICIPO":           "AJ_ANTICIPO",
+    "ID_ITEM":            "ID_ITEM",
+    "IMPORTE":            "IMPORTE",
+}
+
+DATE_COLS = {"LC_FECHA_RECAUDO", "LC_FECHA_VENC", "LC_FECHA_EMISION"}
+
+
+# ── Schema do request ─────────────────────────────────────────────────────────
+class ChequeRequest(BaseModel):
+    FILE_INBOUND: str
+
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+def _clean_value(val: Any) -> Any:
+    """Converte NaN / NaT para None e Timestamps para string ISO."""
+    if val is None:
+        return None
+    if isinstance(val, float) and math.isnan(val):
+        return None
+    if hasattr(val, "strftime"):
+        return val.strftime("%Y-%m-%d")
+    return val
+
+
+def _read_sheet(xls: pd.ExcelFile, sheet_name: str, col_map: dict) -> pd.DataFrame:
+    """Lê uma aba do Excel pelo nome, renomeia colunas e descarta extras."""
+    df = xls.parse(sheet_name, dtype=str)
+
+    # Remove colunas completamente vazias (artefato comum do PeopleSoft)
+    df = df.dropna(axis=1, how="all")
+    df.columns = df.columns.str.strip()
+
+    # Mantém apenas as colunas mapeadas que existem no arquivo
+    existing = {k: v for k, v in col_map.items() if k in df.columns}
+    df = df[list(existing.keys())].rename(columns=existing)
+    return df
+
+
+def _coerce_numeric(df: pd.DataFrame, cols: list) -> pd.DataFrame:
+    """Converte colunas numéricas — substitui vírgula por ponto antes."""
+    for col in cols:
+        if col in df.columns:
+            df[col] = (
+                df[col]
+                .astype(str)
+                .str.replace(",", ".", regex=False)
+                .str.strip()
+            )
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df
+
+
+def _coerce_dates(df: pd.DataFrame, cols: set) -> pd.DataFrame:
+    """Formata colunas de data para 'YYYY-MM-DD'."""
+    for col in cols:
+        if col in df.columns:
+            df[col] = pd.to_datetime(df[col], errors="coerce").dt.strftime("%Y-%m-%d")
+    return df
+
+
+# ── Endpoint ──────────────────────────────────────────────────────────────────
+
+@app.post("/cheques")
+async def processar_cheques(payload: ChequeRequest):
+    file_path = _translate_path(payload.FILE_INBOUND)
+
+    if not os.path.isfile(file_path):
+        raise HTTPException(status_code=404, detail=f"Arquivo não encontrado: {file_path}")
+
+    try:
+        xls = pd.ExcelFile(file_path, engine="openpyxl")
+
+        # ── CABECERA ──────────────────────────────────────────────────────
+        df_cab = _read_sheet(xls, "CABECERA", CABECERA_COLS)
+        df_cab = _coerce_numeric(df_cab, ["SECUENCIA", "TOTAL_AMT"])
+        df_cab = _coerce_dates(df_cab, DATE_COLS)
+        df_cab["SECUENCIA"] = df_cab["SECUENCIA"].astype("Int64")
+
+        # ── DETALLE ───────────────────────────────────────────────────────
+        df_det = _read_sheet(xls, "DETALLE", DETALLE_COLS)
+        df_det = _coerce_numeric(df_det, ["SECUENCIA_CABECERA", "IMPORTE"])
+        df_det["SECUENCIA_CABECERA"] = df_det["SECUENCIA_CABECERA"].astype("Int64")
+
+        # ── Montagem do JSON ──────────────────────────────────────────────
+        result = []
+        for _, row in df_cab.iterrows():
+            cab_dict: dict[str, Any] = {}
+            for col in df_cab.columns:
+                val = row[col]
+                if col == "SECUENCIA":
+                    cab_dict[col] = int(val) if pd.notna(val) else None
+                elif col == "TOTAL_AMT":
+                    cab_dict[col] = float(val) if pd.notna(val) else None
+                else:
+                    cab_dict[col] = _clean_value(val)
+
+            # Detalhe vinculado à SECUENCIA corrente
+            seq = row["SECUENCIA"]
+            det_rows = df_det[df_det["SECUENCIA_CABECERA"] == seq]
+
+            linhas = []
+            for _, d in det_rows.iterrows():
+                linhas.append({
+                    "SECUENCIA_CABECERA": int(d["SECUENCIA_CABECERA"]) if pd.notna(d["SECUENCIA_CABECERA"]) else None,
+                    "AJ_ANTICIPO":        _clean_value(d.get("AJ_ANTICIPO")),
+                    "ID_ITEM":            _clean_value(d.get("ID_ITEM")),
+                    "IMPORTE":            float(d["IMPORTE"]) if pd.notna(d["IMPORTE"]) else None,
+                })
+
+            cab_dict["AJ_POSCQ_L_DOC"] = linhas
+            result.append(cab_dict)
+
+        return JSONResponse(content={"AJ_POSCQ_H_DOC": result})
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))

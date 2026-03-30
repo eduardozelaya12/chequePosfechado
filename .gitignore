@@ -1,0 +1,17 @@
+# Dados de teste
+test_data/
+gerar_xlsx_teste.py
+
+# Arquivos Excel e CSV (dados sensíveis)
+*.xlsx
+*.csv
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.env
+venv/
