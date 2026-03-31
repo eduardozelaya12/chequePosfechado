@@ -10,12 +10,18 @@ Retorna JSON no formato AJ_POSCQ_H_DOC / AJ_POSCQ_L_DOC.
 
 import os
 import math
+import logging
 from typing import Any
 
 import pandas as pd
 from fastapi import FastAPI, HTTPException
+import json
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Cheques Posfechados API", version="1.0.0")
 
@@ -29,6 +35,12 @@ DOCKER_MOUNT = os.getenv("DOCKER_MOUNT", "/data/LOGS_BR")
 def _translate_path(raw_path: str) -> str:
     """Converte caminho UNC Windows para o ponto de montagem Docker."""
     normalized = raw_path.strip().replace("\\", "/")
+    
+    # Forçar duas barras no começo caso o usuário tenha enviado apenas uma 
+    # (ex: \ajbogapps1 -> //ajbogapps1)
+    if normalized.startswith("/") and not normalized.startswith("//"):
+        normalized = "/" + normalized
+        
     unc_normalized = UNC_PREFIX.replace("\\", "/")
     if normalized.lower().startswith(unc_normalized.lower()):
         return DOCKER_MOUNT + normalized[len(unc_normalized):]
@@ -125,11 +137,36 @@ def _coerce_dates(df: pd.DataFrame, cols: set) -> pd.DataFrame:
 # ── Endpoint ──────────────────────────────────────────────────────────────────
 
 @app.post("/cheques")
-async def processar_cheques(payload: ChequeRequest):
-    file_path = _translate_path(payload.FILE_INBOUND)
+async def processar_cheques(request: Request):
+    # Lemos o corpo puro (raw) da requisição antes do FastAPI tentar validar o JSON
+    body_bytes = await request.body()
+    body_str = body_bytes.decode("utf-8")
+    
+    # O JSON do PeopleSoft pode vir com barras literais simples "\", o que quebra o parser.
+    # Para salvar o JSON, fazemos replace de "\" por "\\", tornando o raw JSON válido.
+    # Exceção: não substituímos duplicamente se por acaso já mandarem "\\".
+    fixed_body = body_str.replace("\\", "\\\\").replace("\\\\\\\\", "\\\\")
+
+    try:
+        payload_dict = json.loads(fixed_body)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=422, detail=f"Erro fatal de JSON: impossível converter. Detalhe: {str(exc)}")
+    
+    raw_path = payload_dict.get("FILE_INBOUND")
+    if not raw_path:
+        raise HTTPException(status_code=422, detail="Campo FILE_INBOUND não encontrado no JSON")
+
+    file_path = _translate_path(raw_path)
+
+    logger.info(f"=== INICIO PROCESSAMENTO ===")
+    logger.info(f"Caminho original recebido do request: {raw_path}")
+    logger.info(f"Caminho traduzido procurado no container: {file_path}")
 
     if not os.path.isfile(file_path):
+        logger.error(f"Arquivo não foi encontrado localmente no container: {file_path}")
         raise HTTPException(status_code=404, detail=f"Arquivo não encontrado: {file_path}")
+    
+    logger.info(f"Arquivo encontrado! Iniciando extração dos dados...")
 
     try:
         xls = pd.ExcelFile(file_path, engine="openpyxl")

@@ -5,13 +5,11 @@ services:
     build: .
     container_name: cheques-posfechados-api
     ports:
-      - "8000:8000"
+      - "8001:8000"
     volumes:
-      # Monta o share de rede do PeopleSoft via SMB/CIFS (mesmo padrão do terceroBrasil)
       - /mnt/ajbogapps1/LOGS_BR:/data/LOGS_BR
     environment:
       - TZ=America/Argentina/Buenos_Aires
-      - UNC_PREFIX=\\ajbogapps1\LOGS_BR
       - DOCKER_MOUNT=/data/LOGS_BR
     networks:
       - network_usrtest
