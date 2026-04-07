@@ -8,14 +8,14 @@ O Excel deve ter duas abas:
 Retorna JSON no formato AJ_POSCQ_H_DOC / AJ_POSCQ_L_DOC.
 """
 
+import io
 import os
 import math
 import logging
+import json
 from typing import Any
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException
-import json
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -165,55 +165,139 @@ async def processar_cheques(request: Request):
     if not os.path.isfile(file_path):
         logger.error(f"Arquivo não foi encontrado localmente no container: {file_path}")
         raise HTTPException(status_code=404, detail=f"Arquivo não encontrado: {file_path}")
-    
-    logger.info(f"Arquivo encontrado! Iniciando extração dos dados...")
+
+    # ── Bypass de cache CIFS/OS (robusto) ────────────────────────────────
+    # Montagens CIFS cacheiam metadados e conteúdo. posix_fadvise não
+    # funciona nesse cenário. A estratégia abaixo é:
+    #   1) Forçar refresh de metadados CIFS (listando o diretório pai)
+    #   2) Ler o arquivo com O_DIRECT se disponível (bypass page cache)
+    #   3) Caso O_DIRECT falhe (comum em CIFS), ler normalmente mas
+    #      invalidar o page cache ANTES e DEPOIS da leitura
+    #   4) Calcular hash MD5 para logs de auditoria
+
+    import hashlib
+
+    # 1) Forçar refresh dos metadados CIFS listando o diretório pai
+    #    Isso obriga o cliente CIFS a re-consultar o servidor SMB para
+    #    obter os metadados atualizados (tamanho, mtime, etc.)
+    parent_dir = os.path.dirname(file_path)
+    try:
+        os.listdir(parent_dir)
+        logger.info(f"Listagem do diretório pai forçada para refresh CIFS: {parent_dir}")
+    except OSError as e:
+        logger.warning(f"Falha ao listar diretório pai {parent_dir}: {e}")
+
+    # 2) Stat APÓS o refresh de metadados
+    stat_info = os.stat(file_path)
+    logger.info(f"Arquivo encontrado! size={stat_info.st_size} bytes, "
+                f"mtime={stat_info.st_mtime}, ctime={stat_info.st_ctime}")
 
     try:
-        xls = pd.ExcelFile(file_path, engine="openpyxl")
+        # 3) Invalidar page cache ANTES da leitura
+        try:
+            fd_pre = os.open(file_path, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd_pre, 0, 0, os.POSIX_FADV_DONTNEED)
+                logger.info("Page cache invalidado ANTES da leitura (DONTNEED)")
+            except (AttributeError, OSError):
+                logger.info("posix_fadvise não disponível; continuando")
+            finally:
+                os.close(fd_pre)
+        except OSError:
+            pass
 
-        # ── CABECERA ──────────────────────────────────────────────────────
-        df_cab = _read_sheet(xls, "CABECERA", CABECERA_COLS)
-        df_cab = _coerce_numeric(df_cab, ["SECUENCIA", "TOTAL_AMT"])
-        df_cab = _coerce_dates(df_cab, DATE_COLS)
-        df_cab["SECUENCIA"] = df_cab["SECUENCIA"].astype("Int64")
+        # 4) Tentar leitura com O_DIRECT (bypass total do page cache)
+        file_bytes = None
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_DIRECT", 0)
+            fd = os.open(file_path, flags)
+            try:
+                file_bytes = b""
+                while True:
+                    # O_DIRECT requer leituras alinhadas; usamos 512KB chunks
+                    chunk = os.read(fd, 524288)
+                    if not chunk:
+                        break
+                    file_bytes += chunk
+                logger.info(f"Leitura O_DIRECT bem sucedida: {len(file_bytes)} bytes")
+            finally:
+                os.close(fd)
+        except OSError as e:
+            # O_DIRECT frequentemente falha em CIFS — fallback para leitura normal
+            logger.info(f"O_DIRECT falhou ({e}); usando leitura padrão com invalidação de cache")
+            file_bytes = None
 
-        # ── DETALLE ───────────────────────────────────────────────────────
-        df_det = _read_sheet(xls, "DETALLE", DETALLE_COLS)
-        df_det = _coerce_numeric(df_det, ["SECUENCIA_CABECERA", "IMPORTE"])
-        df_det["SECUENCIA_CABECERA"] = df_det["SECUENCIA_CABECERA"].astype("Int64")
+        # 5) Fallback: leitura normal
+        if file_bytes is None:
+            with open(file_path, "rb") as f:
+                file_bytes = f.read()
+            logger.info(f"Leitura padrão: {len(file_bytes)} bytes")
 
-        # ── Montagem do JSON ──────────────────────────────────────────────
-        result = []
-        for _, row in df_cab.iterrows():
-            cab_dict: dict[str, Any] = {}
-            for col in df_cab.columns:
-                val = row[col]
-                if col == "SECUENCIA":
-                    cab_dict[col] = int(val) if pd.notna(val) else None
-                elif col == "TOTAL_AMT":
-                    cab_dict[col] = float(val) if pd.notna(val) else None
-                else:
-                    cab_dict[col] = _clean_value(val)
+        # 6) Invalidar page cache DEPOIS da leitura (para não poluir futuras leituras)
+        try:
+            fd_post = os.open(file_path, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd_post, 0, 0, os.POSIX_FADV_DONTNEED)
+                logger.info("Page cache invalidado APÓS a leitura (DONTNEED)")
+            except (AttributeError, OSError):
+                pass
+            finally:
+                os.close(fd_post)
+        except OSError:
+            pass
 
-            # Detalhe vinculado à SECUENCIA corrente
-            seq = row["SECUENCIA"]
-            det_rows = df_det[df_det["SECUENCIA_CABECERA"] == seq]
+        # 7) Hash MD5 para auditoria — permite verificar se o conteúdo mudou
+        content_hash = hashlib.md5(file_bytes).hexdigest()
+        logger.info(f"MD5 do conteúdo lido: {content_hash}")
 
-            linhas = []
-            for _, d in det_rows.iterrows():
-                linhas.append({
-                    "SECUENCIA_CABECERA": int(d["SECUENCIA_CABECERA"]) if pd.notna(d["SECUENCIA_CABECERA"]) else None,
-                    "AJ_ANTICIPO":        _clean_value(d.get("AJ_ANTICIPO")),
-                    "ID_ITEM":            _clean_value(d.get("ID_ITEM")),
-                    "IMPORTE":            float(d["IMPORTE"]) if pd.notna(d["IMPORTE"]) else None,
-                })
+        buf = io.BytesIO(file_bytes)
 
-            cab_dict["AJ_POSCQ_L_DOC"] = linhas
-            result.append(cab_dict)
+        with pd.ExcelFile(buf, engine="openpyxl") as xls:
+            # ── CABECERA ─────────────────────────────────────────────────
+            df_cab = _read_sheet(xls, "CABECERA", CABECERA_COLS)
+            df_cab = _coerce_numeric(df_cab, ["SECUENCIA", "TOTAL_AMT"])
+            df_cab = _coerce_dates(df_cab, DATE_COLS)
+            df_cab["SECUENCIA"] = df_cab["SECUENCIA"].astype("Int64")
 
+            # ── DETALLE ──────────────────────────────────────────────────
+            df_det = _read_sheet(xls, "DETALLE", DETALLE_COLS)
+            df_det = _coerce_numeric(df_det, ["SECUENCIA_CABECERA", "IMPORTE"])
+            df_det["SECUENCIA_CABECERA"] = df_det["SECUENCIA_CABECERA"].astype("Int64")
+
+            # ── Montagem do JSON ─────────────────────────────────────────
+            result = []
+            for _, row in df_cab.iterrows():
+                cab_dict: dict[str, Any] = {}
+                for col in df_cab.columns:
+                    val = row[col]
+                    if col == "SECUENCIA":
+                        cab_dict[col] = int(val) if pd.notna(val) else None
+                    elif col == "TOTAL_AMT":
+                        cab_dict[col] = float(val) if pd.notna(val) else None
+                    else:
+                        cab_dict[col] = _clean_value(val)
+
+                # Detalhe vinculado à SECUENCIA corrente
+                seq = row["SECUENCIA"]
+                det_rows = df_det[df_det["SECUENCIA_CABECERA"] == seq]
+
+                linhas = []
+                for _, d in det_rows.iterrows():
+                    linhas.append({
+                        "SECUENCIA_CABECERA": int(d["SECUENCIA_CABECERA"]) if pd.notna(d["SECUENCIA_CABECERA"]) else None,
+                        "AJ_ANTICIPO":        _clean_value(d.get("AJ_ANTICIPO")),
+                        "ID_ITEM":            _clean_value(d.get("ID_ITEM")),
+                        "IMPORTE":            float(d["IMPORTE"]) if pd.notna(d["IMPORTE"]) else None,
+                    })
+
+                cab_dict["AJ_POSCQ_L_DOC"] = linhas
+                result.append(cab_dict)
+
+        logger.info(f"Processamento concluído: {len(result)} cheque(s) retornados")
         return JSONResponse(content={"AJ_POSCQ_H_DOC": result})
 
     except HTTPException:
         raise
     except Exception as exc:
+        logger.exception("Erro ao processar o arquivo Excel")
         raise HTTPException(status_code=500, detail=str(exc))
