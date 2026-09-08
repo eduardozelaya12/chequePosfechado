@@ -17,6 +17,7 @@ from typing import Any
 
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -56,7 +57,7 @@ CABECERA_COLS = {
     "SECUENCIA":        "SECUENCIA",
     "DEPOSIT_BU":       "DEPOSIT_BU",
     "CUST_ID":          "CUST_ID",
-    "AJ_TIPO_CHEQUE":   "AJ_TIPO_CHEQUE",
+    "*TIPO_CHEQUE (nuevo)": "AJ_TIPO_CHEQUE",
     "LC_NUM_CHEQUE":    "LC_NUM_CHEQUE",
     "LC_PLAZA_BANCO":   "LC_PLAZA_BANCO",
     "LC_CODIGO_BANCO":  "LC_CODIGO_BANCO",
@@ -99,16 +100,23 @@ def _clean_value(val: Any) -> Any:
 
 
 def _read_sheet(xls: pd.ExcelFile, sheet_name: str, col_map: dict) -> pd.DataFrame:
-    """Lê uma aba do Excel pelo nome, renomeia colunas e descarta extras."""
-    df = xls.parse(sheet_name, dtype=str)
+    """Lê uma aba do Excel pelo nome e renomeia colunas conforme o mapeamento.
 
-    # Remove colunas completamente vazias (artefato comum do PeopleSoft)
-    df = df.dropna(axis=1, how="all")
+    Sempre retorna TODAS as colunas de `col_map`, mesmo que a coluna não
+    exista na planilha ou esteja 100% vazia — o PeopleCode do lado do
+    PeopleSoft espera essas chaves presentes no JSON (como null), e uma
+    coluna vazia sendo descartada silenciosamente já causou falha de
+    validação de data no AE (chave ausente em vez de null).
+    """
+    df = xls.parse(sheet_name, dtype=str)
     df.columns = df.columns.str.strip()
 
-    # Mantém apenas as colunas mapeadas que existem no arquivo
+    # Mantém apenas as colunas mapeadas que existem no arquivo, renomeia,
+    # e usa reindex para garantir que toda coluna do mapeamento apareça
+    # no resultado (preenchida com NaN quando ausente/vazia na planilha).
     existing = {k: v for k, v in col_map.items() if k in df.columns}
-    df = df[list(existing.keys())].rename(columns=existing)
+    df = df.rename(columns=existing)
+    df = df.reindex(columns=list(col_map.values()))
     return df
 
 
@@ -141,7 +149,7 @@ async def processar_cheques(request: Request):
     # Lemos o corpo puro (raw) da requisição antes do FastAPI tentar validar o JSON
     body_bytes = await request.body()
     body_str = body_bytes.decode("utf-8")
-    
+
     # O JSON do PeopleSoft pode vir com barras literais simples "\", o que quebra o parser.
     # Para salvar o JSON, fazemos replace de "\" por "\\", tornando o raw JSON válido.
     # Exceção: não substituímos duplicamente se por acaso já mandarem "\\".
@@ -151,11 +159,19 @@ async def processar_cheques(request: Request):
         payload_dict = json.loads(fixed_body)
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=422, detail=f"Erro fatal de JSON: impossível converter. Detalhe: {str(exc)}")
-    
+
     raw_path = payload_dict.get("FILE_INBOUND")
     if not raw_path:
         raise HTTPException(status_code=422, detail="Campo FILE_INBOUND não encontrado no JSON")
 
+    # Toda a parte de I/O (resolução do arquivo no mount CIFS + parsing do Excel)
+    # roda em threadpool para não bloquear o event loop do Uvicorn — um único
+    # engasgo do CIFS não pode mais travar /health e as demais requisições.
+    result = await run_in_threadpool(_processar_arquivo, raw_path)
+    return JSONResponse(content={"AJ_POSCQ_H_DOC": result})
+
+
+def _processar_arquivo(raw_path: str) -> list:
     file_path = _translate_path(raw_path)
 
     logger.info(f"=== INICIO PROCESSAMENTO ===")
@@ -163,8 +179,15 @@ async def processar_cheques(request: Request):
     logger.info(f"Caminho traduzido procurado no container: {file_path}")
 
     if not os.path.isfile(file_path):
-        logger.error(f"Arquivo não foi encontrado localmente no container: {file_path}")
-        raise HTTPException(status_code=404, detail=f"Arquivo não encontrado: {file_path}")
+        # PeopleSoft às vezes manda o FILE_INBOUND sem a extensão (.xlsx).
+        # Antes de falhar, tentamos o mesmo caminho com .xlsx anexado.
+        candidate = file_path + ".xlsx"
+        if os.path.isfile(candidate):
+            logger.warning(f"Caminho recebido sem extensão; usando fallback: {candidate}")
+            file_path = candidate
+        else:
+            logger.error(f"Arquivo não foi encontrado localmente no container: {file_path}")
+            raise HTTPException(status_code=404, detail=f"Arquivo não encontrado: {file_path}")
 
     # ── Bypass de cache CIFS/OS (robusto) ────────────────────────────────
     # Montagens CIFS cacheiam metadados e conteúdo. posix_fadvise não
@@ -294,7 +317,7 @@ async def processar_cheques(request: Request):
                 result.append(cab_dict)
 
         logger.info(f"Processamento concluído: {len(result)} cheque(s) retornados")
-        return JSONResponse(content={"AJ_POSCQ_H_DOC": result})
+        return result
 
     except HTTPException:
         raise
